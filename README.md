@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/images/banner.png" alt="MiNavigate on a Xiaomi Smart Band, dark and light map" width="100%"></p>
+<p align="center"><img src="docs/images/minavigate-banner.png" alt="MiNavigate on a Xiaomi Smart Band, dark and light map" width="100%"></p>
 
 <h3 align="center">Leave the phone in your pocket. The way is on your wrist.</h3>
 
