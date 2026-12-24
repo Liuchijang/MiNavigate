@@ -1,0 +1,36 @@
+# Proprietary SDK & secrets
+*.aar
+*.jks
+*.keystore
+local.properties
+secrets.properties
+
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+captures/
+
+# Vela / Node
+node_modules/
+dist/
+*.rpk
+!release/*.rpk
+
+# Map data
+*.mbtiles
+*.osm.pbf
+*-gh/
+
+# Shared APK/.rpk signing key (tools/gen-signing.sh) — never commit
+keys/
+band/sign/
+*.p12
+*.pem
+
+# Reference screenshots with personal places
+photo_*.jpg
+
+tools/band-ride/out/

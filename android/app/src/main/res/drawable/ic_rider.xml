@@ -1,0 +1,10 @@
+<!-- Phone map puck: a blue arrow with softly rounded corners with a white rim in a soft halo. The round-joined strokes
+     round the corners. Matches tools/gen-rider-icon.js. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="72dp" android:height="72dp" android:viewportWidth="140" android:viewportHeight="140">
+    <path android:pathData="M70,4 a66,66 0 1 0 0.01,0 Z" android:fillColor="#331A73E8" />
+    <path android:pathData="M70,40 L94,95 L70,84 L46,95 Z" android:fillColor="#FFFFFF"
+        android:strokeColor="#FFFFFF" android:strokeWidth="24" android:strokeLineJoin="round" />
+    <path android:pathData="M70,40 L94,95 L70,84 L46,95 Z" android:fillColor="#1A73E8"
+        android:strokeColor="#1A73E8" android:strokeWidth="10" android:strokeLineJoin="round" />
+</vector>

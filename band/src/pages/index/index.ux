@@ -1,0 +1,1670 @@
+<template>
+  <stack class="page" style="background-color: {{view === 'map' ? paper : '#000000'}};">
+    <!-- Map view: tiles arrive already turned so the direction of travel is up. They sit still inside `sheet`, and
+         a position only moves its sheet: two values change per frame instead of two per tile. -->
+    <div class="layer" show="{{view === 'map'}}">
+      <!-- A wheel turns its map around the rider, only while the road turns: any angle but 0 halves the pace. -->
+      <div class="wheel" style="opacity: {{opacity0}}; transform: {{turn0}};">
+        <div class="sheet" style="left: {{x0 + 224}}px; top: {{y0 + 17}}px;">
+          <image
+            for="{{tiles0}}"
+            tid="id"
+            class="tile"
+            src="{{$item.uri}}"
+            style="left: {{$item.left}}px; top: {{$item.top}}px;"
+            @complete="onTileShown($item.id, true)"
+            @error="onTileShown($item.id, false)"
+          ></image>
+        </div>
+        <!-- Bits of map without the road, sent before the rider gets there: this window starts at the rider, so they
+             show only behind the arrow. -->
+        <div class="behind">
+          <div class="sheet" style="left: {{x0 + 224}}px; top: {{y0 - 303}}px;">
+            <image
+              for="{{patches0}}"
+              tid="id"
+              class="patch"
+              src="{{$item.uri}}"
+              style="left: {{$item.left}}px; top: {{$item.top}}px; width: {{$item.w}}px; height: {{$item.h}}px;"
+            ></image>
+          </div>
+        </div>
+      </div>
+      <!-- A turn loads the new direction on the wheel not in use, then swaps them. Never both turned, nor one half
+           transparent: that took 760 ms per step instead of 100 (2026-12-24). -->
+      <div class="wheel" style="opacity: {{opacity1}}; transform: {{turn1}};">
+        <div class="sheet" style="left: {{x1 + 224}}px; top: {{y1 + 17}}px;">
+          <image
+            for="{{tiles1}}"
+            tid="id"
+            class="tile"
+            src="{{$item.uri}}"
+            style="left: {{$item.left}}px; top: {{$item.top}}px;"
+            @complete="onTileShown($item.id, true)"
+            @error="onTileShown($item.id, false)"
+          ></image>
+        </div>
+        <div class="behind">
+          <div class="sheet" style="left: {{x1 + 224}}px; top: {{y1 - 303}}px;">
+            <image
+              for="{{patches1}}"
+              tid="id"
+              class="patch"
+              src="{{$item.uri}}"
+              style="left: {{$item.left}}px; top: {{$item.top}}px; width: {{$item.w}}px; height: {{$item.h}}px;"
+            ></image>
+          </div>
+        </div>
+      </div>
+      <!-- Over the map until its first screen is complete: tiles popping up one by one look broken. -->
+      <div class="layer veil" style="background-color: {{paper}}; opacity: {{veil}};"></div>
+      <image class="rider" src="{{riderSrc}}"></image>
+    </div>
+
+    <!-- Glass, black or white as the map is. Under the text view it is always black. -->
+    <image class="panel-bg" show="{{view === 'map'}}" src="{{panelSrc}}"></image>
+    <div class="panel" show="{{view === 'map'}}">
+      <div class="panel-row">
+        <image class="arrow" src="{{arrowSrc}}"></image>
+        <text class="dist" style="color: {{ink}};">{{distValue}}</text>
+        <text class="unit" style="color: {{soft}};">{{distUnit}}</text>
+      </div>
+      <text class="street" style="color: {{ink}};">{{street}}</text>
+      <text class="trip" style="color: {{dim}};">{{tripText}}</text>
+    </div>
+
+    <!-- Text view, also Google Maps guidance before the map arrives. Read at a glance, top down: which way, how far,
+         which street; the trip sits apart at the bottom. PNGs because Vela's canvas shows nothing on Band 9. -->
+    <image class="trip-bg" show="{{view === 'card' && !idle && tripMain !== ''}}" src="/common/panel.png"></image>
+    <div class="card" show="{{view === 'card' && !idle}}">
+      <image class="big-arrow" src="{{bigArrowSrc}}" @complete="onIcon(true)" @error="onIcon(false)"></image>
+      <div class="big-row">
+        <text class="big-dist">{{distValue}}</text>
+        <text class="big-unit">{{distUnit}}</text>
+      </div>
+      <text class="big-street">{{street || actionText}}</text>
+    </div>
+    <div class="trip-box" show="{{view === 'card' && !idle && tripMain !== ''}}">
+      <text class="trip-main">{{tripMain}}</text>
+      <text class="trip-sub">{{tripSub}}</text>
+    </div>
+
+    <!-- The time, in every view but the waiting screen. Glass only over the map. -->
+    <image class="clock-bg" show="{{view === 'map'}}" src="{{clockSrc}}"></image>
+    <div class="clock" show="{{view === 'map' || !idle}}">
+      <text class="clock-text" style="color: {{view === 'map' ? ink : '#ffffff'}};">{{clock}}</text>
+    </div>
+
+    <!-- Also at the start of a ride, over the map until its first screen is complete. -->
+    <div class="idle" show="{{begin || (view === 'card' && idle)}}">
+      <image class="big-arrow" src="/common/idle.png"></image>
+      <text class="idle-name">MiNavigate</text>
+      <text class="idle-hint">{{idleHint}}</text>
+      <text class="credit">{{credit}}</text>
+    </div>
+  </stack>
+</template>
+
+<script>
+import vibrator from '@system.vibrator'
+import file from '@system.file'
+import brightness from '@system.brightness'
+import Link from '../../common/link'
+import { decodeBase64 } from '../../common/base64'
+import {
+  PROTOCOL_VERSION, APP_VERSION, FRAME_NAV_DELTA, FRAME_POS, FRAME_TILE, FRAME_DROP, FRAME_TEXT, FRAME_PATCH, FRAME_WAY, FRAME_WAY_ON,
+  TILE_SIZE, WORDS, THEMES, parseTileId, formatDistance, formatDuration, formatClock
+} from '../../common/protocol'
+
+// Band 9 screen and rider position; must match BandScreen.BAND_9 on the phone.
+const W = 192
+const H = 490
+const ANCHOR_X = 96
+const ANCHOR_Y = 303
+// The phone keeps this at 32 by dropping tiles it no longer needs (TilePlanner.BAND_CACHE); this is a backstop.
+const MAX_TILES = 38
+// A tile joins the template this many pixels before it scrolls into view; a position moves the map some 10 px.
+const NEAR_PX = 40
+// The same for the side new road comes from: decoding took up to 0.5 s, so a tile starts some 2 s early at city speed.
+const AHEAD_PX = 60
+// Rows the sheet has above the screen. When only one is left, all its tiles are placed, and loaded, again.
+const BASE_UP = 3
+// Patches held, one per some 14 m: the road visible behind the rider (some 100 m) and a few ahead.
+const MAX_PATCHES = 14
+// The old direction stays until the tiles of the new one are decoded, so a turn does not flash black.
+// This only caps the wait; decoding a turned screen took up to 507 ms (2026-12-22).
+const SWAP_MS = 1200
+// Without a route the map turns this fast, in degrees per ms. On a route it follows the road, at most this fast.
+const TURN_RATE = 0.12
+// The band rides on along the road for this long without news.
+const WAY_MAX_MS = 8000
+// In decimetres: further off than this is a jump; this near a standing rider is left alone; and the old map stays this much
+// longer when tiles of the next are missing (SPARE_M in SeenArea.kt).
+const WAY_JUMP_DM = 360
+const WAY_REST_DM = 25
+const LATE_DM = 200
+// After so many degrees the map looks which tiles it needs.
+const LEAN_SYNC_DEG = 6
+// A sheet is laid out anew only this many tiles to the side: that makes the band decode all its pictures again.
+const BASE_SIDE = 3
+const KEEP_PX = 160
+const MAX_KEPT = 12
+// A step takes the band 60-100 ms to draw; waiting longer than this on top only adds to it (2026-12-24).
+const RIDE_STEP_MS = 15
+const RIDE_LOG_MS = 10000
+// The map behind a corner is loaded this long before it, one picture at a time: all at once stopped the turn for up to
+// 0.7 s (2026-12-24). Not earlier, as both maps are in memory meanwhile.
+const PRELOAD_MS = 8000
+// After the last degree; how long the banner may be late, and how often it looks.
+const TURN_REST_MS = 200
+const NAV_WAIT_MS = 1500
+const NAV_LOOK_MS = 150
+const PRELOAD_EVERY_MS = 250
+const PRELOAD_LOOK_MS = 1000
+const UPRIGHT = JSON.stringify({ rotate: '0deg' })
+// The band decodes a picture when it first draws it, not when it reports it `complete`; a whole map at once stops it for
+// 0.6 s, and it forgets those it does not draw. So pictures for later show this many pixels each in the top left corner of the
+// screen, which its round glass hides: in steps, as one covered by another is not drawn. It must be the very <image> that is
+// used later: another one with the same file is decoded again.
+const PEEK_PX = 2
+const MAX_PEEKS = 12
+// In both maps together during a turn, see turnSheet.
+const MAX_TURN_TILES = 14
+// The tiles carry no credit line (it ran across the map), so the idle screen does.
+const MAP_CREDIT = '© OpenStreetMap'
+// Positions come twice a second; in between the map glides on at the speed they name.
+const GLIDE_MS = 60
+// Stop guessing after this. A rider who stops is reported at once, so this is for a lost link.
+// HyperOS cuts the link for up to 1.1 s, at 1, 5 and 13 s into a ride and then once a minute (2026-12-22).
+const GLIDE_MAX_MS = 1700 // unless the phone allows more: it knows how long the road runs straight
+// While the map glides on without news, tiles still have to join the template.
+const GLIDE_SYNC_MS = 1000
+// Without news the distances count down by themselves, for this long.
+const COUNT_MS = 500
+const COUNT_AFTER_MS = 1200
+const COUNT_MAX_MS = 10000
+// A wrong guess is made good over about this long: positions arrive up to 0.2 s late, and following each one shook
+// the map (user, 2026-12-22).
+const GLIDE_FIX_MS = 600
+// An offset this small is left alone when the rider stops, and one below the second never moves the map.
+const REST_PX = 6
+const ROUND_PX = 0.8
+// Roads weave a little around the map's direction: the arrow may be this far beside the line's middle (the line is
+// 16 px wide) before the map follows sideways.
+const SIDE_PX = 3
+// Further off than this is not a wrong guess but a jump (new fix, link back).
+const GLIDE_JUMP_PX = 80
+// The map opens with whatever is there after this long.
+const OPEN_MS = 2500
+// At the start of a ride the waiting screen stays instead, for longer (user, 2026-12-23): the first tiles took 2.2 s.
+const BEGIN_MS = 5000
+// Without a map or a word about the text view by then, the text view comes by itself.
+const START_MS = 3000
+// Above the panel: what must be there first.
+const CLEAR_H = 354
+// Backstop for a redrawn tile that never reports it is shown (off screen).
+const RETIRE_MS = 1000
+// Files are deleted one at a time, long after their picture left the screen and never during a turn: the band
+// hung and restarted when many deletes met the decoding of a new map (2026-12-22).
+const TRASH_AFTER_MS = 3000
+const TRASH_EVERY_MS = 400
+// Gap between pulses of one cue. Vela's 'long' and 'short' durations are firmware-defined and not yet
+// measured on Band 9, so the gap is generous enough to keep pulses countable.
+const PULSE_GAP_LONG_MS = 900
+const PULSE_GAP_SHORT_MS = 450
+// Without Pos frames for this long the map is stale, so show the turn card instead.
+const MAP_STALE_MS = 12000
+const CLOCK_MS = 5000
+const LOOK_FILE = 'internal://files/look.txt'
+// A new style's tiles take up to this long; the panel changes with them, or after this.
+const THEME_WAIT_MS = 2500
+// A glide step later than this is reported with what the band did meanwhile.
+const STALL_MS = 200
+const BIG_ICON_DIR = '/common/t/t'
+
+/** The short way from 0 to `deg`. */
+function norm(deg) {
+  return ((((deg + 180) % 360) + 360) % 360) - 180
+}
+
+function headingOf(space) {
+  return parseInt(space.split('.')[0], 36) * 5
+}
+
+/** World pixels to the grid of a space (MapSpace.kt). */
+function toGrid(space, x, y) {
+  const a = (headingOf(space) * Math.PI) / 180
+  return [x * Math.cos(a) + y * Math.sin(a), -x * Math.sin(a) + y * Math.cos(a)]
+}
+
+/** How far the map turns for a road `off` degrees from its heading: not for a few, exactly from 9 on (HeadingPlan.lean). */
+function leanFor(off) {
+  const a = Math.abs(off)
+  return (a >= 9 ? a : Math.max(0, (a - 3) * 1.5)) * (off < 0 ? -1 : 1)
+}
+
+export default {
+  private: {
+    view: 'card',
+    arrowSrc: '',
+    bigArrowSrc: '',
+    idle: true,
+    begin: false,
+    credit: MAP_CREDIT,
+    idleHint: WORDS.en.idle,
+    paper: THEMES.dark.paper,
+    ink: THEMES.dark.ink,
+    soft: THEMES.dark.soft,
+    dim: THEMES.dark.dim,
+    panelSrc: '/common/panel.png',
+    riderSrc: '/common/rider.png',
+    clockSrc: '/common/clock.png',
+    clock: '',
+    tiles0: [],
+    tiles1: [],
+    patches0: [],
+    patches1: [],
+    x0: 0,
+    y0: 0,
+    x1: 0,
+    y1: 0,
+    turn0: UPRIGHT,
+    turn1: UPRIGHT,
+    opacity0: 1,
+    opacity1: 0,
+    veil: 0,
+    actionText: '',
+    street: '',
+    tripMain: '',
+    tripSub: '',
+    distValue: '',
+    distUnit: '',
+    tripText: '',
+  },
+
+  // Non-reactive state lives off `this.private` so updates don't re-render the template.
+  onInit() {
+    this.words = WORDS.en
+    this.theme = THEMES.dark
+    this.nextTheme = null
+    this.look = ''
+    this.link = null
+    this.linkState = 'init'
+    this.rider = null // { space, u, v } as shown now
+    this.glide = null // { u, v, at, vu, vv, fu, fv, stepAt }: last position, px per ms, and the exact place shown
+    this.glideTimer = null
+    this.steps = 0
+    this.stepMs = 0 // longest, sum and number of glide steps since the last turn
+    this.stepSum = 0
+    this.stepN = 0
+    this.did = {} // since the last glide step: name -> [times, ms in this script]
+    this.opening = null // tiles decoded since the map view opened, until its first screen is complete
+    this.openTimer = null
+    this.startTimer = null // a ride has begun, map or text not known yet
+    this.base = null // grid position of the sheet's top left: { space, tu, tv }
+    this.cur = 0 // the sheet in use
+    this.swapping = false // the other sheet still shows the old direction
+    this.swapTimer = null
+    this.swing = null // { deg, base, loaded, ready }: the old map still shows, until the new one is decoded
+    this.road = null // the last full road frame; the short ones ride on along it
+    this.way = null // { s, v, at, step, first, pts, legs }: the road ahead, in decimetres along it and per ms
+    this.s = 0 // how far along it the map is
+    this.up = null // the direction that points up now, in degrees
+    this.syncedUp = 0
+    this.preAt = 0
+    this.turnedAt = 0
+    this.navSince = 0
+    this.navTimer = null
+    this.rodeAt = 0
+    this.lateSince = 0 // the next map should show but its tiles are missing
+    this.rode = null // steps since the last ride log
+    this.heldPatches = [] // come in during a turn
+    this.pre = null // { space, tu, tv, u, v }: the map behind the next corner, on the other sheet
+    this.peeking = false // the sheet not in use, or the new one until halfway round, shows slivers in the corner
+    this.preTimer = null
+    this.waiting = {} // tiles that must be decoded before the new direction shows
+    this.decodeMs = -1
+    this.nav = null // last keyframe { k, m, d, st, rd, rt }
+    this.lastHapId = -1
+    this.pulseTimer = null
+    this.chunks = {} // tile id -> { parts: [], got: n }
+    this.tileMeta = {} // tile id -> { key, space, tu, tv, uri, shownAt }
+    this.tileOrder = [] // ids, oldest first
+    this.patchList = [] // { id, space, u, v, w, h, uri }, oldest first
+    this.trash = [] // { uri, at } files to delete, oldest first
+    this.trashTimer = null
+    this.retired = {} // tile picture -> { key, uri } of the picture it replaces
+    this.lastPosAt = 0
+    this.syncedAt = 0
+    this.countTimer = null
+    this.navAt = 0
+    this.loads = 0
+    this.reloads = 0
+    this.mapAskedAt = 0 // map view opened, first tile not decoded yet
+  },
+
+  onReady() {
+    this.clearOldFiles()
+    this.loadLook()
+    this.openLink()
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: true })
+    } catch (e) {}
+    this.setArrow(null)
+    this.tick()
+  },
+
+  /** The band's own time; it touches the template once a minute. */
+  tick() {
+    const t = formatClock(new Date())
+    if (t !== this.clock) this.clock = t
+    setTimeout(() => this.tick(), CLOCK_MS)
+  },
+
+  onShow() {
+    // Re-create the channel: a previous instance may have died while the page was hidden.
+    if (this.link) this.openLink()
+  },
+
+  /** Kept in a file: the band app often starts long before the phone says hello. */
+  loadLook() {
+    file.readText({
+      uri: LOOK_FILE,
+      success: (d) => {
+        const p = ((d && d.text) || '').split(' ')
+        // The phone may have been quicker than the file.
+        if (this.look || p.length < 2) return
+        this.setLanguage(p[0])
+        this.setTheme(p[1])
+      },
+      fail: () => {}
+    })
+  },
+
+  onLook(lang, theme) {
+    const look = lang + ' ' + theme
+    if (!lang || !theme || look === this.look) return
+    this.look = look
+    this.setLanguage(lang)
+    this.setTheme(theme)
+    file.writeText({ uri: LOOK_FILE, text: look, success: () => {}, fail: () => {} })
+  },
+
+  setTheme(name) {
+    const t = THEMES[name]
+    if (!t) return
+    this.nextTheme = t
+    if (this.view !== 'map') this.applyTheme()
+    else setTimeout(() => this.applyTheme(), THEME_WAIT_MS)
+  },
+
+  applyTheme() {
+    const t = this.nextTheme
+    this.nextTheme = null
+    if (!t || t === this.theme) return
+    this.theme = t
+    this.paper = t.paper
+    this.ink = t.ink
+    this.soft = t.soft
+    this.dim = t.dim
+    this.panelSrc = '/common/panel' + t.suffix + '.png'
+    this.setArrow(this.nav ? this.nav.m : null)
+    this.riderSrc = '/common/rider' + t.suffix + '.png'
+    this.clockSrc = '/common/clock' + t.suffix + '.png'
+  },
+
+  setLanguage(code) {
+    const w = WORDS[code]
+    if (!w || w === this.words) return
+    this.words = w
+    this.idleHint = w.idle
+    if (this.nav) this.applyNav()
+  },
+
+  openLink() {
+    if (!this.link) {
+      this.link = new Link((msg) => this.onMessage(msg), (s) => {
+        this.linkState = s
+        // Tell the phone which tiles survived (none after an app restart) so it resends what is missing.
+        if (s === 'ready') this.sendReceipt('', true, 'sync')
+      })
+    }
+    this.link.open()
+  },
+
+  onMessage(msg) {
+    const t = Date.now()
+    if (Array.isArray(msg)) this.onFrame(msg)
+    else if (msg && msg.t) this.onObject(msg)
+    this.note(Array.isArray(msg) ? 'f' + msg[0] : msg && msg.t, t)
+  },
+
+  /** Counts a piece of work for the stall report; `since` is when it began. */
+  note(what, since) {
+    const d = this.did[what] || (this.did[what] = [0, 0])
+    d[0]++
+    if (since) d[1] += Date.now() - since
+  },
+
+  reportStall(ms) {
+    const phase = this.opening ? 'open' : this.swapping ? 'turn' : 'ride'
+    const did = Object.keys(this.did).map((k) => k + ' x' + this.did[k][0] + ' ' + this.did[k][1])
+    this.link.send({ t: 'log', m: 'stall ' + ms + ' ' + phase + ': ' + did.join(', ') })
+  },
+
+  onObject(m) {
+    switch (m.t) {
+      case 'hi':
+        this.onLook(m.lg, m.th)
+        this.link.send({ t: 'ha', pv: PROTOCOL_VERSION, av: APP_VERSION, w: W, h: H, cap: ['tile', 'hap', 'patch', 'ahead', 'way', 'on'] })
+        this.sendReceipt('', true, 'hello')
+        break
+      case 'pi':
+        this.link.send({ t: 'po', s: m.s, ts: m.ts })
+        break
+      case 'pr':
+        this.link.send({ t: 'pa', s: m.s })
+        break
+      case 'nav':
+        this.nav = { k: m.k, m: m.m, d: m.d, st: m.st, rd: m.rd, rt: m.rt, v: m.v || 0 }
+        this.showNav()
+        this.countDown()
+        break
+      case 'hap':
+        // The phone decides when to buzz; a resend after a link re-take carries the same id.
+        if (m.i !== this.lastHapId) {
+          this.lastHapId = m.i
+          this.buzz(m.n, m.l === 1)
+          this.link.send({ t: 'log', m: 'hap ' + m.i + ' x' + m.n + (m.l === 1 ? ' long' : ' short') })
+        }
+        break
+      case 'end':
+        this.nav = null
+        if (this.countTimer) clearTimeout(this.countTimer)
+        this.countTimer = null
+        this.started()
+        this.begin = false
+        this.view = 'card'
+        this.idle = true
+        this.idleHint = this.words.idle
+        this.actionText = ''
+        this.street = ''
+        this.tripMain = ''
+        this.tripSub = ''
+        this.distValue = ''
+        this.distUnit = ''
+        this.tripText = ''
+        this.setArrow(null)
+        this.dropTiles(this.tileOrder.slice())
+        this.resetSheets()
+        this.dropPatches(0)
+        this.stopGlide()
+        this.rider = null
+        this.base = null
+        this.link.send({ t: 'log', m: 'end' })
+        break
+    }
+  },
+
+  onFrame(f) {
+    switch (f[0]) {
+      case FRAME_NAV_DELTA: {
+        // A delta is only meaningful against the keyframe it was built from.
+        if (!this.nav || this.nav.k !== f[1]) return
+        this.nav.d = f[2]
+        this.nav.rd = f[3]
+        this.nav.rt = f[4]
+        const ch = f[5] || {}
+        if (ch.m !== undefined && ch.m !== null) this.nav.m = parseInt(ch.m, 10)
+        if (ch.st !== undefined && ch.st !== null) this.nav.st = ch.st
+        this.nav.v = f[6] || 0
+        this.showNav()
+        this.countDown()
+        break
+      }
+      case FRAME_POS:
+        this.way = null
+        this.onPos(f[1], f[2], f[3], (f[6] || 0) / 1000, (f[7] || 0) / 1000, f[8] || GLIDE_MAX_MS)
+        this.showMap()
+        this.moveMap()
+        break
+      case FRAME_WAY:
+        this.road = f
+        this.onWay(f)
+        break
+      case FRAME_WAY_ON:
+        if (this.road) this.onWay([FRAME_WAY, f[1], f[2]].concat(this.road.slice(3)))
+        break
+      case FRAME_TEXT:
+        this.stopGlide()
+        if (this.nav) this.started()
+        this.begin = false
+        this.view = 'card'
+        this.lastPosAt = 0
+        this.link.send({ t: 'log', m: 'view text, image loads ' + this.loads + ', repeated ' + this.reloads })
+        break
+      case FRAME_TILE:
+        this.onTileChunk(f[1], f[2], f[3], f[4])
+        break
+      case FRAME_PATCH:
+        this.onPatch(f)
+        break
+      case FRAME_DROP:
+        this.dropTiles(f.slice(1))
+        break
+    }
+  },
+
+  // ---- navigation banner ----
+
+  /** The map is turning on a route. Whatever else is drawn or decoded then stops it for 0.3-0.8 s (2026-12-24). */
+  turns() {
+    return !!this.way && this.view === 'map' && Date.now() - this.turnedAt < TURN_REST_MS
+  },
+
+  /** The banner waits for the end of a turn, but not long; the buzz does not wait. */
+  showNav() {
+    const now = Date.now()
+    if (!this.navSince) this.navSince = now
+    if (this.navTimer) clearTimeout(this.navTimer)
+    this.navTimer = null
+    if (this.turns() && now - this.navSince < NAV_WAIT_MS) {
+      this.navTimer = setTimeout(() => this.showNav(), NAV_LOOK_MS)
+      return
+    }
+    this.navSince = 0
+    if (this.nav) this.applyNav()
+  },
+
+  applyNav() {
+    const n = this.nav
+    if (Date.now() - this.lastPosAt > MAP_STALE_MS) this.view = 'card'
+    if (this.idle && !this.startTimer) {
+      this.idleHint = this.words.loading
+      this.startTimer = setTimeout(() => this.started(), START_MS)
+    }
+    this.actionText = this.words.maneuver[n.m] || ''
+    this.street = n.st || ''
+    this.showDistances(n.d, n.rd)
+    this.setArrow(n.m)
+  },
+
+  /** The waiting screen has done its job, or goes on over the map until that is complete (`begin`). */
+  started() {
+    if (this.startTimer) clearTimeout(this.startTimer)
+    this.startTimer = null
+    this.idle = false
+  },
+
+  showDistances(d, rd) {
+    const n = this.nav
+    const dist = formatDistance(d).split(' ')
+    this.distValue = dist[0]
+    this.distUnit = dist[1] || ''
+    // "1 giờ 25": with "phút" as well, a long trip is wider than the curved end of the screen.
+    const full = n.rt > 0 ? formatDuration(n.rt, this.words) : ''
+    const time = n.rt >= 3600 ? full.replace(this.words.min, '').trim() : full
+    this.tripText = [time, rd > 0 ? formatDistance(rd) : ''].filter((t) => t).join(' · ')
+    this.tripMain = time
+    const sub = []
+    if (rd > 0) sub.push(formatDistance(rd))
+    if (n.rt > 0) sub.push(formatClock(new Date(Date.now() + n.rt * 1000)))
+    this.tripSub = sub.join(' · ')
+  },
+
+  /** Starts over with every message; between them the distances go on at the last speed, never past the turn. */
+  countDown() {
+    this.navAt = Date.now()
+    if (this.countTimer) clearTimeout(this.countTimer)
+    this.countTimer = this.nav.v > 0 && this.nav.d >= 0 ? setTimeout(() => this.count(), COUNT_AFTER_MS) : null
+  },
+
+  count() {
+    this.countTimer = null
+    const n = this.nav
+    if (!n) return
+    const t = Date.now() - this.navAt
+    const gone = (n.v / 10) * (t / 1000)
+    if (!this.turns()) this.showDistances(Math.max(0, n.d - gone), n.rd > 0 ? Math.max(1, n.rd - gone) : n.rd)
+    if (t < COUNT_MAX_MS && gone < n.d) this.countTimer = setTimeout(() => this.count(), COUNT_MS)
+  },
+
+  buzz(pulses, long) {
+    if (this.pulseTimer) clearTimeout(this.pulseTimer)
+    const gap = long ? PULSE_GAP_LONG_MS : PULSE_GAP_SHORT_MS
+    let left = Math.max(1, Math.min(pulses, 4))
+    const one = () => {
+      try {
+        vibrator.vibrate({ mode: long ? 'long' : 'short' })
+      } catch (e) {}
+      left--
+      this.pulseTimer = left > 0 ? setTimeout(one, gap) : null
+    }
+    one()
+  },
+
+  // Reported once per icon so an on-device run shows over adb whether bundled images load.
+  onIcon(ok) {
+    const key = this.bigArrowSrc + (ok ? ' ok' : ' FAILED')
+    if (this.lastIconReport === key) return
+    this.lastIconReport = key
+    this.link.send({ t: 'log', m: 'icon ' + key })
+  },
+
+  setArrow(m) {
+    const none = m === null || m === undefined
+    // "Head" (10) looks like "continue" (0). One picture less: each file makes the package's CERT 45 bytes longer.
+    if (parseInt(m, 10) === 10) m = 0
+    this.arrowSrc = none ? '' : this.theme.icons + m + '.png'
+    this.bigArrowSrc = none ? '' : BIG_ICON_DIR + m + '.png'
+  },
+
+  // ---- map ----
+
+  onTileChunk(id, i, n, data) {
+    let entry = this.chunks[id]
+    if (!entry) {
+      // Never hold more than two half-received tiles; band RAM is tight.
+      const ids = Object.keys(this.chunks)
+      if (ids.length >= 2) delete this.chunks[ids[0]]
+      entry = this.chunks[id] = { parts: new Array(n), got: 0 }
+    }
+    if (entry.parts[i] === undefined) {
+      entry.parts[i] = data
+      entry.got++
+    }
+    if (entry.got < n) return
+    delete this.chunks[id]
+    const had = this.tileMeta[parseTileId(id).id]
+    if (had && had.key === id) {
+      // Sent again because our receipt got lost. Its file may be on screen, so it must not be written again.
+      this.sendReceipt(id, true, 'again')
+      return
+    }
+    const uri = 'internal://files/t_' + id.replace(/\./g, '_') + '.png'
+    this.trash = this.trash.filter((f) => f.uri !== uri)
+    const t = Date.now()
+    const buffer = decodeBase64(entry.parts.join(''))
+    this.note('b64', t)
+    file.writeArrayBuffer({
+      uri: uri,
+      buffer: buffer,
+      success: () => {
+        const t1 = Date.now()
+        this.addTile(id, uri)
+        this.note('stored', t1)
+      },
+      fail: (data, code) => this.sendReceipt(id, false, 'write fail ' + code)
+    })
+  },
+
+  addTile(key, uri) {
+    const p = parseTileId(key)
+    const old = this.tileMeta[p.id]
+    if (!old) this.tileOrder.push(p.id)
+    this.tileMeta[p.id] = { key: key, space: p.space, tu: p.tu, tv: p.tv, uri: uri, shownAt: 0 }
+    if (old && old.uri !== uri) {
+      this.retire(old.key)
+      // Redrawn (the route behind the rider is gone): the old picture stays underneath until the new one shows.
+      this.retired[key] = { key: old.key, uri: old.uri }
+      if (old.shownAt && this.view === 'map') setTimeout(() => this.retire(key), RETIRE_MS)
+      else this.retire(key)
+    }
+    if (this.tileOrder.length > MAX_TILES) this.dropTiles([this.tileOrder[0]])
+    // Stored is what the phone waits for: most tiles are for later and are not decoded until they show.
+    this.sendReceipt(key, true, '')
+    if (!this.rider || p.space !== this.rider.space) return
+    const tiles = this['tiles' + this.cur]
+    const at = old ? tiles.find((t) => t.id === old.key) : null
+    if (at) {
+      // Touch only this tile: assigning the whole list makes the band load the other tiles again too.
+      this.tileMeta[p.id].shownAt = Date.now()
+      tiles.push({ id: key, uri: uri, left: at.left, top: at.top })
+    } else this.syncTiles()
+  },
+
+  onPatch(f) {
+    // Storing one during a turn stopped it for 0.5 s (2026-12-24).
+    if (this.swing) {
+      this.heldPatches.push(f)
+      // The phone waits 1.5 s for this, less than some turns take, and would send it again.
+      this.sendReceipt('p' + f[1], true, 'held')
+      return
+    }
+    const id = 'p' + f[1]
+    if (this.patchList.some((p) => p.id === id)) {
+      this.sendReceipt(id, true, 'again')
+      return
+    }
+    const uri = 'internal://files/' + id + '.png'
+    file.writeArrayBuffer({
+      uri: uri,
+      buffer: decodeBase64(f[7]),
+      success: () => {
+        this.patchList.push({ id: id, space: f[2], u: f[3], v: f[4], w: f[5], h: f[6], uri: uri })
+        const t = Date.now()
+        this.dropPatches(MAX_PATCHES)
+        this.syncPatches()
+        this.note('patch', t)
+        this.sendReceipt(id, true, '')
+      },
+      fail: (data, code) => this.sendReceipt(id, false, 'write fail ' + code)
+    })
+  },
+
+  /** Keeps the newest `max`. */
+  dropPatches(max) {
+    while (this.patchList.length > max) {
+      const p = this.patchList.shift()
+      this.unlist('patches', p.id)
+      this.discard(p.uri)
+    }
+  },
+
+  /** Like syncTiles: touches single entries, as assigning the list loads every picture again. */
+  syncPatches() {
+    const b = this.base
+    if (!b || this.view !== 'map') return
+    const shown = this['patches' + this.cur]
+    const list = this.patchList.filter((p) => p.space === b.space).map((p) => ({
+      id: p.id, uri: p.uri, w: p.w, h: p.h, left: p.u - b.tu * TILE_SIZE, top: p.v - b.tv * TILE_SIZE
+    }))
+    for (let i = shown.length - 1; i >= 0; i--) {
+      const t = shown[i]
+      if (!list.some((n) => n.id === t.id && n.left === t.left && n.top === t.top)) shown.splice(i, 1)
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (!shown.some((t) => t.id === list[i].id)) shown.push(list[i])
+    }
+  },
+
+  /** Removes the picture that tile picture `key` has replaced. */
+  retire(key) {
+    const r = this.retired[key]
+    if (!r) return
+    delete this.retired[key]
+    this.unlist('tiles', r.key)
+    this.discard(r.uri)
+  },
+
+  /** Takes one picture off both sheets. */
+  unlist(kind, id) {
+    for (let n = 0; n < 2; n++) {
+      const list = this[kind + n]
+      const i = list.findIndex((t) => t.id === id)
+      if (i >= 0) list.splice(i, 1)
+    }
+  },
+
+  discard(uri) {
+    this.trash.push({ uri: uri, at: Date.now() })
+    if (!this.trashTimer) this.trashTimer = setTimeout(() => this.emptyTrash(), TRASH_AFTER_MS)
+  },
+
+  emptyTrash() {
+    this.trashTimer = null
+    const f = this.trash[0]
+    if (!f) return
+    const shown = ['tiles0', 'tiles1', 'patches0', 'patches1'].some((k) => this[k].some((t) => t.uri === f.uri))
+    if (!this.swapping && !shown && Date.now() - f.at >= TRASH_AFTER_MS) {
+      this.trash.shift()
+      this.note('del')
+      file.delete({ uri: f.uri, success: () => {}, fail: () => {} })
+    } else if (shown) this.trash.push(this.trash.shift())
+    if (this.trash.length) this.trashTimer = setTimeout(() => this.emptyTrash(), TRASH_EVERY_MS)
+  },
+
+  sendReceipt(id, ok, detail) {
+    this.link.send({ t: 'rc', id: id, ok: ok ? 1 : 0, dec: this.decodeMs, kept: this.tileOrder.slice(), d: detail })
+  },
+
+  /** A position came: the map view opens if it is not there. */
+  showMap() {
+    this.lastPosAt = Date.now()
+    if (this.view === 'map') return
+    // The sheet still holds where the map was when it was last seen; start clean.
+    this.resetSheets()
+    this.base = null
+    this.begin = this.idle
+    if (this.begin) this.idleHint = this.words.loading
+    this.started()
+    this.view = 'map'
+    this.veil = 1
+    this.opening = {}
+    if (this.openTimer) clearTimeout(this.openTimer)
+    this.openTimer = setTimeout(() => this.open(), this.begin ? BEGIN_MS : OPEN_MS)
+    this.mapAskedAt = Date.now()
+    this.openedAt = Date.now()
+    this.link.send({ t: 'log', m: 'view map, ' + this.tileOrder.length + ' tiles held' })
+  },
+
+  // ---- riding along the road ----
+
+  onWay(f) {
+    const now = Date.now()
+    const pts = []
+    let x = 0
+    let y = 0
+    let h = 0
+    for (let i = 0; i + 2 < f[5].length; i += 3) pts.push([(x += f[5][i]), (y += f[5][i + 1]), (h += f[5][i + 2])])
+    const before = this.way
+    this.way = { s: f[1], v: f[2] / 1000, at: now, step: f[3], first: f[4], pts: pts, legs: f[6] }
+    const version = (w) => w.legs[0][1].split('.')[1]
+    const anew = !before || this.view !== 'map' || version(before) !== version(this.way) || Math.abs(f[1] - this.s) > WAY_JUMP_DM
+    if (anew) this.s = f[1]
+    this.glide = null
+    if (!before || this.view !== 'map') this.rodeAt = now
+    // Then any map will do, also one whose tiles are not here yet.
+    if (this.view !== 'map') this.rider = null
+    this.showMap()
+    this.follow(0)
+    this.moveMap()
+    this.preloadNext()
+    if (!this.glideTimer) this.glideTimer = setTimeout(() => this.step(), RIDE_STEP_MS)
+  },
+
+  /** Position and direction of the road `s` decimetres along it. */
+  roadAt(s) {
+    const w = this.way
+    const i = Math.max(0, Math.min(w.pts.length - 1, s / w.step - w.first))
+    const a = w.pts[Math.floor(i)]
+    const b = w.pts[Math.min(w.pts.length - 1, Math.floor(i) + 1)]
+    const t = i - Math.floor(i)
+    return { x: a[0] + (b[0] - a[0]) * t, y: a[1] + (b[1] - a[1]) * t, deg: a[2] + norm(b[2] - a[2]) * t }
+  },
+
+  /** Puts the rider at this.s, on the map drawn for there, and turns towards the road for `dt` ms. */
+  follow(dt) {
+    const legs = this.way.legs
+    const p = this.roadAt(this.s)
+    let k = 0
+    while (k + 1 < legs.length && legs[k + 1][0] <= this.s) k++
+    let space = legs[k][1]
+    const old = this.rider && this.rider.space
+    if (old && old !== space) {
+      const now = Date.now()
+      if (!this.lateSince) this.lateSince = now
+      const g = toGrid(space, p.x, p.y)
+      if (this.holds(space, g[0], g[1], headingOf(space) - this.up) || now - this.lateSince > SWAP_MS || this.s > legs[k][0] + LATE_DM) this.lateSince = 0
+      else space = old
+    } else this.lateSince = 0
+    const up = headingOf(space) + leanFor(norm(p.deg - headingOf(space)))
+    if (this.up === null) this.up = up
+    const by = norm(up - this.up)
+    this.up += Math.max(-TURN_RATE * dt, Math.min(TURN_RATE * dt, by))
+    const g = toGrid(space, p.x, p.y)
+    this.rider = { space: space, u: Math.round(g[0]), v: Math.round(g[1]) }
+    return Math.abs(by) > 0.3
+  },
+
+  /** Whether the map round the rider and some way ahead is here, turned by `deg`. */
+  holds(space, u, v, deg) {
+    const c = Math.cos((deg * Math.PI) / 180)
+    const s = Math.sin((deg * Math.PI) / 180)
+    const cell = (p) => Math.floor(p / TILE_SIZE)
+    for (let y = -160; y <= CLEAR_H - ANCHOR_Y; y += 42) {
+      for (let x = -80; x <= 80; x += 40) if (!this.tileMeta[space + '.' + cell(u + x * c + y * s).toString(36) + '.' + cell(v - x * s + y * c).toString(36)]) return false
+    }
+    return true
+  },
+
+  rideOn() {
+    const now = Date.now()
+    const w = this.way
+    const dt = now - this.rodeAt
+    this.rodeAt = now
+    this.tally(dt)
+    const off = w.s + w.v * Math.min(now - w.at, WAY_MAX_MS) - this.s
+    if (w.v || Math.abs(off) > WAY_REST_DM) this.s += Math.max(0, this.glideBy(off, w.v, dt))
+    const r = this.rider
+    const up = this.up
+    const turning = this.follow(dt)
+    const leant = Math.abs(norm(this.up - this.syncedUp)) >= LEAN_SYNC_DEG
+    // Leant far enough it does not wait for the next pixel: in a sharp turn that left a gap at the edge for some 0.1 s.
+    if (leant || r.space !== this.rider.space || r.u !== this.rider.u || r.v !== this.rider.v) {
+      this.moveMap(now - this.syncedAt < GLIDE_SYNC_MS && !leant)
+    } else if (up !== this.up || this.swing) this.leanMaps()
+    if (up !== this.up) this.turnedAt = now
+    this.logRide(dt, up !== this.up)
+    // Also without news.
+    if (now - this.preAt > PRELOAD_LOOK_MS) this.preloadNext()
+    this.note('step', now)
+    if ((w.v && now - w.at < WAY_MAX_MS) || off > WAY_REST_DM || turning || this.swing) this.glideTimer = setTimeout(() => this.step(), RIDE_STEP_MS)
+  },
+
+  /** One step for the statistics and the stall report. */
+  tally(dt) {
+    if (dt > STALL_MS) this.reportStall(dt)
+    this.did = {}
+    this.stepMs = Math.max(this.stepMs, dt)
+    this.stepSum += dt
+    this.stepN++
+  },
+
+  logRide(dt, turning) {
+    const l = this.rode || (this.rode = { at: Date.now(), turn: [], lean: [], on: [] })
+    l[turning ? 'turn' : this.rider && this['turn' + this.cur] !== UPRIGHT ? 'lean' : 'on'].push(dt)
+    if (Date.now() - l.at < RIDE_LOG_MS) return
+    this.rode = null
+    const say = (a) => a.length + ' steps, avg ' + Math.round(a.reduce((x, y) => x + y, 0) / Math.max(1, a.length)) + ', worst ' + a.sort((x, y) => y - x).slice(0, 5).join(' ')
+    this.link.send({ t: 'log', m: 'rode: turning ' + say(l.turn) + '; leaning ' + say(l.lean) + '; upright ' + say(l.on) })
+  },
+
+  /** The map behind the next change, see preload. */
+  preloadNext() {
+    this.preAt = Date.now()
+    const w = this.way
+    const next = w.legs.find((l) => l[0] > this.s)
+    if (!next || !w.v) return
+    const p = this.roadAt(next[0])
+    const g = toGrid(next[1], p.x, p.y)
+    this.preload([[(next[0] - this.s) / w.v, next[1], g[0], g[1], -leanFor(norm(p.deg - headingOf(next[1])))]])
+  },
+
+  /** How far the map of `space` is turned now, clockwise. */
+  leanOf(space) {
+    return this.up === null ? 0 : norm(headingOf(space) - this.up)
+  },
+
+  setTurn(n, deg) {
+    const t = Math.abs(deg) < 0.3 ? UPRIGHT : JSON.stringify({ rotate: deg.toFixed(1) + 'deg' })
+    if (this['turn' + n] !== t) this['turn' + n] = t
+  },
+
+  onPos(space, u, v, vu, vv, max) {
+    const now = Date.now()
+    const g = this.glide
+    const r = this.rider
+    const near = g && r && r.space === space && this.view === 'map' && Math.abs(r.u - u) + Math.abs(r.v - v) < GLIDE_JUMP_PX
+    if (!near) this.rider = { space: space, u: u, v: v }
+    this.glide = {
+      u: u, v: v, at: now, vu: vu, vv: vv, max: max, fu: near ? g.fu : u, fv: near ? g.fv : v, stepAt: near && this.glideTimer ? g.stepAt : now
+    }
+    if (!this.glideTimer) this.glideTimer = setTimeout(() => this.step(), GLIDE_MS)
+  },
+
+  /** The first screen is complete, or has taken too long. */
+  open() {
+    if (!this.opening) return
+    if (this.openTimer) clearTimeout(this.openTimer)
+    this.openTimer = null
+    this.link.send({ t: 'log', m: 'map opened after ' + (Date.now() - this.openedAt) + ' ms, ' + (this.screenDecoded() ? 'complete' : 'with gaps') })
+    this.opening = null
+    this.begin = false
+    this.veil = 0
+  },
+
+  screenDecoded() {
+    const r = this.rider
+    if (!r || !this.opening) return false
+    const cell = (p) => Math.floor(p / TILE_SIZE)
+    for (let tv = cell(r.v - ANCHOR_Y); tv <= cell(r.v - ANCHOR_Y + CLEAR_H - 1); tv++) {
+      for (let tu = cell(r.u - ANCHOR_X); tu <= cell(r.u - ANCHOR_X + W - 1); tu++) {
+        if (!this.opening[r.space + '.' + tu + '.' + tv]) return false
+      }
+    }
+    return true
+  },
+
+  stopGlide() {
+    this.way = null
+    if (this.glideTimer) clearTimeout(this.glideTimer)
+    this.glideTimer = null
+    this.glide = null
+  },
+
+  step() {
+    this.glideTimer = null
+    if (this.way && this.view === 'map') {
+      this.rideOn()
+      return
+    }
+    const g = this.glide
+    const r = this.rider
+    if (!g || !r || this.view !== 'map') return
+    const now = Date.now()
+    const t = now - g.at
+    const go = Math.min(t, g.max)
+    const dt = now - g.stepAt
+    g.stepAt = now
+    if (dt > STALL_MS) this.reportStall(dt)
+    this.did = {}
+    const du = g.u + g.vu * go - g.fu
+    this.stepMs = Math.max(this.stepMs, dt)
+    this.stepSum += dt
+    this.stepN++
+    const dv = g.v + g.vv * go - g.fv
+    const standing = !g.vu && !g.vv
+    if (!standing || Math.abs(du) + Math.abs(dv) > REST_PX) {
+      g.fu += Math.abs(du) > SIDE_PX ? (du - (du > 0 ? SIDE_PX : -SIDE_PX)) * Math.min(1, dt / 200) : 0
+      g.fv += this.glideBy(dv, g.vv, dt)
+    }
+    const u = Math.abs(g.fu - r.u) > ROUND_PX ? Math.round(g.fu) : r.u
+    const v = Math.abs(g.fv - r.v) > ROUND_PX ? Math.round(g.fv) : r.v
+    if (u !== r.u || v !== r.v) {
+      r.u = u
+      r.v = v
+      this.steps++
+      this.moveMap(now - this.syncedAt < GLIDE_SYNC_MS)
+    }
+    const turning = this.turnBy(dt)
+    this.note('step', now)
+    if (t < g.max || this.swing || turning) this.glideTimer = setTimeout(() => this.step(), GLIDE_MS)
+  },
+
+  /** This step along one axis: the speed plus some of what is missing, `off`. Ahead of the rider it waits, never backs up. */
+  glideBy(off, speed, dt) {
+    const own = speed * dt
+    const by = own + (off - own) * Math.min(1, dt / GLIDE_FIX_MS)
+    return by * speed < 0 ? 0 : by
+  },
+
+  /** Only moves the sheet, unless the rider has reached tiles that are not placed yet. */
+  moveMap(gliding) {
+    const r = this.rider
+    const tu = Math.floor((r.u - ANCHOR_X) / TILE_SIZE)
+    const tv = Math.floor((r.v - ANCHOR_Y) / TILE_SIZE)
+    const b = this.base
+    const fresh = !b || b.space !== r.space || Math.abs(tu - b.tu) > BASE_SIDE || tv <= b.tv || tv > b.tv + BASE_UP
+    const turned = fresh && b && b.space !== r.space
+    const top = fresh ? tv - BASE_UP : b.tv
+    const x = (fresh ? tu : b.tu) * TILE_SIZE - r.u + ANCHOR_X
+    const y = top * TILE_SIZE - r.v + ANCHOR_Y
+    if (fresh) {
+      this.note('place')
+      this.base = { space: r.space, tu: tu, tv: top }
+      if (turned) {
+        this.applyTheme()
+        this.turnSheet(b)
+      }
+      this.nextX = x
+      this.nextY = y
+      this.placeTiles(turned)
+      if (!this.peeksNow()) this.syncPatches()
+    } else {
+      this.nextX = x
+      this.nextY = y
+      // Touches the template only when a tile comes near the screen or leaves it. Once per position is enough.
+      if (!gliding && !this.peeksNow()) {
+        this.syncedAt = Date.now()
+        this.syncedUp = this.up || 0
+        this.syncTiles()
+      }
+    }
+    if (!this.peeksNow()) {
+      this['x' + this.cur] = x
+      this['y' + this.cur] = y
+    }
+    this.leanMaps()
+  },
+
+  /** The map in use is a new one that has not come out of the corner yet. */
+  peeksNow() {
+    return this.peeking && this.swapping
+  },
+
+  /** Whether a tile at (left, top) on a sheet at (x, y) is on screen, within `margin` of it or within `above` over it. */
+  near(left, top, x, y, margin, above, bottom, deg) {
+    if (deg) {
+      // The tile's middle on the screen, and half of what it covers there.
+      const c = Math.cos((deg * Math.PI) / 180)
+      const s = Math.sin((deg * Math.PI) / 180)
+      const dx = left + x + TILE_SIZE / 2 - ANCHOR_X
+      const dy = top + y + TILE_SIZE / 2 - ANCHOR_Y
+      const half = (TILE_SIZE / 2) * (Math.abs(c) + Math.abs(s))
+      const sx = dx * c - dy * s + ANCHOR_X
+      const sy = dx * s + dy * c + ANCHOR_Y
+      return sx + half > -margin && sx - half < W + margin && sy + half > -above && sy - half < (bottom || H) + margin
+    }
+    return left + x < W + margin && left + x + TILE_SIZE > 0 && top + y < (bottom || H) + margin && top + y + TILE_SIZE > -above
+  },
+
+  /** The tiles of a space on screen or about to be: every one in the template costs decoded RAM. `only`: just those in plain view, above the panel. */
+  wantedTiles(b, x, y, only) {
+    const list = []
+    const deg = b.lean === undefined ? this.leanOf(b.space) : b.lean
+    for (let i = 0; i < this.tileOrder.length; i++) {
+      const id = this.tileOrder[i]
+      const m = this.tileMeta[id]
+      if (m.space !== b.space || m.tu < b.tu - BASE_SIDE - 2 || m.tu > b.tu + BASE_SIDE + 2 || m.tv < b.tv - 2 || m.tv > b.tv + BASE_UP + 3) continue
+      const left = (m.tu - b.tu) * TILE_SIZE
+      const top = (m.tv - b.tv) * TILE_SIZE
+      if (!this.near(left, top, x, y, only ? 0 : NEAR_PX, only ? 0 : AHEAD_PX, only || deg ? CLEAR_H : H, deg)) continue
+      if (!m.shownAt) m.shownAt = Date.now()
+      const r = this.retired[m.key]
+      if (r) list.push({ id: r.key, uri: r.uri, left: left, top: top })
+      list.push({ id: m.key, uri: m.uri, left: left, top: top })
+    }
+    return list
+  },
+
+  /** Adds and removes single tiles: assigning the whole list makes the band load all of them again. */
+  syncTiles() {
+    if (!this.base || this.peeksNow()) return
+    const list = this.wantedTiles(this.base, this.nextX, this.nextY, !!this.swing)
+    const tiles = this['tiles' + this.cur]
+    const deg = this.way ? this.leanOf(this.base.space) : 0
+    for (let i = tiles.length - 1; i >= 0; i--) {
+      const t = tiles[i]
+      if (list.some((n) => n.id === t.id && n.left === t.left && n.top === t.top)) continue
+      // While the map turns, a tile just out of view may come back, and would be decoded again.
+      if (deg && tiles.length <= MAX_KEPT && this.tileMeta[parseTileId(t.id).id] && this.near(t.left, t.top, this.nextX, this.nextY, KEEP_PX, KEEP_PX, CLEAR_H, deg)) continue
+      tiles.splice(i, 1)
+    }
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i].id
+      if (!tiles.some((t) => t.id === id)) {
+        tiles.push(list[i])
+        this.note('show')
+      }
+    }
+  },
+
+  /** Loads the map behind the next corner, from the expected positions, where nobody sees it. */
+  preload(list) {
+    if (this.swapping || this.opening || this.view !== 'map') return
+    const e = list.find((n) => n[1] !== this.rider.space)
+    if (!e || e[0] > PRELOAD_MS) return
+    const tu = Math.floor((e[2] - ANCHOR_X) / TILE_SIZE)
+    const tv = Math.floor((e[3] - ANCHOR_Y) / TILE_SIZE)
+    if (!this.pre || this.pre.space !== e[1]) {
+      const n = 1 - this.cur
+      this['tiles' + n] = []
+      // Once: every move of a sheet makes the band report all its pictures again.
+      this['x' + n] = this['y' + n] = -TILE_SIZE
+      this['opacity' + n] = 1
+      this.peeking = true
+      this.pre = { space: e[1], lean: e[4] || 0 }
+    }
+    this.pre.tu = tu
+    this.pre.tv = tv - BASE_UP
+    this.pre.u = e[2]
+    this.pre.v = e[3]
+    if (!this.preTimer) this.preTimer = setTimeout(() => this.preloadOne(), PRELOAD_EVERY_MS)
+  },
+
+  preloadOne() {
+    this.preTimer = null
+    const p = this.pre
+    if (!p || this.swapping) return
+    const x = p.tu * TILE_SIZE - p.u + ANCHOR_X
+    const y = p.tv * TILE_SIZE - p.v + ANCHOR_Y
+    const tiles = this['tiles' + (1 - this.cur)]
+    const news = (deg) => this.wantedTiles({ space: p.space, tu: p.tu, tv: p.tv, lean: deg }, x, y, true).find((t) => !tiles.some((o) => o.id === t.id))
+    // First what shows when the maps change, then what comes into view as this one turns upright.
+    const next = news(p.lean) || (p.lean ? news(p.lean / 2) || news(0) : null)
+    if (!next || tiles.length >= MAX_PEEKS) return
+    tiles.push(this.peek(next, tiles.length))
+    this.note('preload')
+    this.preTimer = setTimeout(() => this.preloadOne(), PRELOAD_EVERY_MS)
+  },
+
+  peek(t, k) {
+    return { id: t.id, uri: t.uri, left: (k + 1) * PEEK_PX, top: (MAX_PEEKS - k) * PEEK_PX }
+  },
+
+  /** The slivers go to their places. */
+  settle() {
+    if (!this.peeking || !this.base) return
+    this.peeking = false
+    const list = this.wantedTiles(this.base, this.nextX, this.nextY, true)
+    this['tiles' + this.cur].forEach((t) => {
+      const at = list.find((n) => n.id === t.id)
+      const m = this.tileMeta[parseTileId(t.id).id]
+      if (!at && !m) return
+      t.left = at ? at.left : (m.tu - this.base.tu) * TILE_SIZE
+      t.top = at ? at.top : (m.tv - this.base.tv) * TILE_SIZE
+    })
+    this['x' + this.cur] = this.nextX
+    this['y' + this.cur] = this.nextY
+    this.syncTiles()
+    this.syncPatches()
+  },
+
+  /** Fresh start on a new grid. After a turn the old map stays until the new one is decoded. */
+  placeTiles(turned) {
+    if (!this.base) return
+    const list = this.wantedTiles(this.base, this.nextX, this.nextY, !!this.swing)
+    if (turned) {
+      this.waiting = {}
+      // Not for those still above the screen.
+      for (let i = 0; i < list.length; i++) if (this.near(list[i].left, list[i].top, this.nextX, this.nextY, this.way ? 0 : NEAR_PX, 0) && !this['tiles' + this.cur].some((t) => t.id === list[i].id)) this.waiting[list[i].id] = true
+      const wait = Object.keys(this.waiting).length
+      if (this.way && this.swing && this.swing.loaded && !wait) {
+        this.reveal()
+        return
+      }
+      this.swapTimer = setTimeout(() => this.reveal(), wait ? SWAP_MS : 0)
+    }
+    if (this.peeksNow()) {
+      const tiles = this['tiles' + this.cur]
+      list.forEach((t) => {
+        if (tiles.length < MAX_PEEKS && !tiles.some((o) => o.id === t.id)) tiles.push(this.peek(t, tiles.length))
+      })
+      return
+    }
+    this['tiles' + this.cur] = list
+  },
+
+  /** The new direction goes on the other sheet, unseen. */
+  turnSheet(old) {
+    if (this.swapping) this.endSwap()
+    const loaded = !!this.pre && this.pre.space === this.rider.space
+    this.pre = null
+    if (!loaded) {
+      this.peeking = false
+      this['tiles' + (1 - this.cur)] = []
+    }
+    // Only pictures in plain view: with 12 or more in both maps the change over took 0.4-1 s, with fewer mostly 0.1-0.5 s
+    // (2026-12-24). Probably decoded ones are forgotten and decoded again; not proven.
+    const x = this['x' + this.cur]
+    const y = this['y' + this.cur]
+    const tiles = this['tiles' + this.cur]
+    for (let i = tiles.length - 1; i >= 0; i--) if (!this.near(tiles[i].left, tiles[i].top, x, y, 0, 0, CLEAR_H, this.leanOf(old.space))) tiles.splice(i, 1)
+    const seen = (t) => (Math.min(W, t.left + x + TILE_SIZE) - Math.max(0, t.left + x)) * (Math.min(CLEAR_H, t.top + y + TILE_SIZE) - Math.max(0, t.top + y))
+    while (tiles.length > 3 && tiles.length + (loaded ? this['tiles' + (1 - this.cur)].length : 0) > MAX_TURN_TILES) {
+      let least = 0
+      for (let i = 1; i < tiles.length; i++) if (seen(tiles[i]) < seen(tiles[least])) least = i
+      tiles.splice(least, 1)
+    }
+    this.swapping = true
+    this.turnAt = Date.now()
+    this.cur = 1 - this.cur
+    // On a route the change is made at once, and pictures hidden even for a moment would be decoded again: 0.6-0.8 s at every
+    // corner (2026-12-24). Without one the old map turns first, and slivers drawn meanwhile cost a stop of 0.3-0.9 s.
+    if (!loaded || !this.way) this['opacity' + this.cur] = 0
+    this.swing = { deg: norm(headingOf(this.rider.space) - headingOf(old.space)), base: old, loaded: loaded, ready: false }
+  },
+
+  /** Without a route: turns towards the heading of the map in use. */
+  turnBy(dt) {
+    if (!this.rider) return false
+    const to = headingOf(this.rider.space)
+    if (this.up === null) this.up = to
+    const by = norm(to - this.up)
+    if (!by && !this.swing) return false
+    this.up += Math.max(-TURN_RATE * dt, Math.min(TURN_RATE * dt, by))
+    this.leanMaps()
+    return Math.abs(by) > 0.3
+  },
+
+  /**
+   * Turns the map that shows so that `up` points up. After a change of tiles that is the old one until the new one is decoded and leans
+   * no further; it then lies exactly where the old one was.
+   */
+  leanMaps() {
+    if (!this.rider) return
+    const w = this.swing
+    const lean = this.leanOf(this.rider.space)
+    if (!w) {
+      this.setTurn(this.cur, lean)
+      return
+    }
+    const was = this.leanOf(w.base.space)
+    if (w.ready && (this.way || Math.abs(lean) <= Math.abs(was) + 2)) {
+      this.settle()
+      this.endSwap()
+      return
+    }
+    const old = 1 - this.cur
+    this.setTurn(old, was)
+    // The rider on the old map's grid: both grids are the same world, turned about its corner.
+    const r = this.rider
+    const c = Math.cos((w.deg * Math.PI) / 180)
+    const s = Math.sin((w.deg * Math.PI) / 180)
+    this['x' + old] = Math.round(w.base.tu * TILE_SIZE - (r.u * c - r.v * s) + ANCHOR_X)
+    this['y' + old] = Math.round(w.base.tv * TILE_SIZE - (r.u * s + r.v * c) + ANCHOR_Y)
+  },
+
+  /** Everything is decoded, or has taken too long: the new map may show. */
+  reveal() {
+    if (this.swapTimer) clearTimeout(this.swapTimer)
+    this.swapTimer = null
+    this.link.send({ t: 'log', m: 'turn ready after ' + (Date.now() - this.turnAt) + ' ms, missing ' + Object.keys(this.waiting).length + ', steps ' + this.stepN + ', avg ' + Math.round(this.stepSum / Math.max(1, this.stepN)) + ' ms, max ' + this.stepMs })
+    this.stepMs = this.stepSum = this.stepN = 0
+    this.waiting = {}
+    if (this.swing) {
+      this.swing.ready = true
+      this.leanMaps()
+      return
+    }
+    this.endSwap()
+  },
+
+  swapOver() {
+    this['opacity' + this.cur] = 1
+    this['opacity' + (1 - this.cur)] = 0
+    this['turn' + (1 - this.cur)] = UPRIGHT
+  },
+
+  endSwap() {
+    if (this.swapTimer) clearTimeout(this.swapTimer)
+    this.swapTimer = null
+    if (this.swapping) this.settle()
+    this.swapping = false
+    if (this.swing) this.link.send({ t: 'log', m: 'turned ' + this.swing.deg + ' degrees after ' + (Date.now() - this.turnAt) + ' ms' + (this.swing.loaded ? '' : ' (not loaded ahead)') + ', tiles ' + this['tiles' + (1 - this.cur)].length + ' ' + this['tiles' + this.cur].length + ', patches ' + this['patches' + (1 - this.cur)].length + ' ' + this['patches' + this.cur].length })
+    this.swing = null
+    if (this.heldPatches.length) {
+      const held = this.heldPatches
+      this.heldPatches = []
+      setTimeout(() => held.forEach((f) => this.onPatch(f)), GLIDE_MS)
+    }
+    this.setTurn(this.cur, this.rider ? this.leanOf(this.rider.space) : 0)
+    this.waiting = {}
+    this.swapOver()
+    this['tiles' + (1 - this.cur)] = []
+    this['patches' + (1 - this.cur)] = []
+  },
+
+  resetSheets() {
+    this.up = null
+    this.pre = null
+    this.peeking = this.swapping = false
+    this.cur = 0
+    this.endSwap()
+    this.tiles0 = []
+    this.patches0 = []
+  },
+
+  onTileShown(key, ok) {
+    const id = parseTileId(key).id
+    const m = this.tileMeta[id]
+    if (!m || m.key !== key) return
+    this.note('seen')
+    if (ok) this.retire(key)
+    if (!ok) {
+      // A file the band cannot show must not count as held, or the phone never sends it again.
+      this.dropTiles([id])
+      this.sendReceipt(id, false, 'image error')
+      return
+    }
+    if (this.opening) {
+      this.opening[m.space + '.' + m.tu + '.' + m.tv] = true
+      if (this.screenDecoded()) this.open()
+    }
+    if (this.mapAskedAt) {
+      this.link.send({ t: 'log', m: 'map drawn after ' + (Date.now() - this.mapAskedAt) + ' ms' })
+      this.mapAskedAt = 0
+    }
+    this.loads++
+    if (m.decoded) this.reloads++
+    else if (m.shownAt > 0) this.decodeMs = Date.now() - m.shownAt
+    m.decoded = true
+    if (this.waiting[key]) {
+      delete this.waiting[key]
+      if (!Object.keys(this.waiting).length) this.reveal()
+    }
+  },
+
+  dropTiles(ids) {
+    let visible = false
+    for (let i = 0; i < ids.length; i++) {
+      const m = this.tileMeta[ids[i]]
+      if (!m) continue
+      if (this.base && m.space === this.base.space) visible = true
+      this.retire(m.key)
+      delete this.tileMeta[ids[i]]
+      this.tileOrder.splice(this.tileOrder.indexOf(ids[i]), 1)
+      this.discard(m.uri)
+    }
+    if (visible) this.syncTiles()
+  },
+
+  /** Tiles of an earlier run are unknown to this one and would fill the band's storage over time. */
+  clearOldFiles() {
+    try {
+      file.list({
+        uri: 'internal://files/',
+        success: (d) => {
+          const list = (d && d.fileList) || []
+          for (let i = 0; i < list.length; i++) {
+            const uri = list[i].uri
+            const held = this.tileOrder.some((id) => this.tileMeta[id].uri === uri)
+            if (/\/(t_[^/]*|p\d+)\.png$/.test(uri) && !held && !this.patchList.some((p) => p.uri === uri)) this.discard(uri)
+          }
+        },
+        fail: () => {}
+      })
+    } catch (e) {}
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 192px;
+  height: 490px;
+  background-color: #000000;
+}
+.layer {
+  position: absolute;
+  left: 0px;
+  top: 0px;
+  width: 192px;
+  height: 490px;
+}
+/* Centred on the anchor and large enough for the screen at any angle. The template adds its offset, 224 and 17, to each sheet. */
+.wheel {
+  position: absolute;
+  left: -224px;
+  top: -17px;
+  width: 640px;
+  height: 640px;
+  transform-origin: 320px 320px;
+}
+.sheet {
+  position: absolute;
+  width: 480px;
+  height: 1680px; /* BASE_UP + 4 tiles */
+}
+/* From the rider (ANCHOR_Y) down. */
+.behind {
+  position: absolute;
+  left: 0px;
+  top: 320px;
+  width: 640px;
+  height: 320px;
+  overflow: hidden;
+}
+.veil {
+  transition-property: opacity;
+  transition-duration: 300ms;
+  transition-timing-function: linear;
+}
+.tile {
+  position: absolute;
+  width: 240px;
+  height: 240px;
+}
+.patch {
+  position: absolute;
+}
+/* Centred on the anchor (96, 303). */
+.rider {
+  position: absolute;
+  left: 66px;
+  top: 273px;
+  width: 60px;
+  height: 60px;
+}
+/* No border: an absolute block with a border did not render on Band 9 (2026-12-21). */
+.panel-bg {
+  position: absolute;
+  left: 0px;
+  top: 354px;
+  width: 192px;
+  height: 136px;
+}
+/* Rows get narrower towards the bottom: the pill's curve starts at y = 394. The gap under the glass edge is 11 px;
+   the arrow row is no taller than the arrow, so the trip line at the bottom moves down less than the top does. */
+.panel {
+  position: absolute;
+  left: 0px;
+  top: 365px;
+  width: 192px;
+  height: 125px;
+  flex-direction: column;
+  align-items: center;
+}
+.panel-row {
+  height: 48px;
+  flex-direction: row;
+  align-items: center;
+}
+.arrow {
+  width: 48px;
+  height: 48px;
+}
+.dist {
+  margin-left: 4px;
+  font-size: 42px;
+  color: #ffffff;
+  font-weight: bold;
+}
+.unit {
+  margin-left: 4px;
+  margin-top: 12px;
+  font-size: 21px;
+  color: #d0d3d8;
+}
+.street {
+  width: 164px;
+  font-size: 20px;
+  color: #ffffff;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+/* One line: wrapped, the distance would be lost. */
+.trip {
+  margin-top: 0px;
+  width: 150px;
+  lines: 1;
+  font-size: 16px;
+  color: #a9b0ba;
+  text-align: center;
+}
+/* The pill-shaped screen is only 100 px wide at y = 14. */
+.clock-bg {
+  position: absolute;
+  left: 58px;
+  top: 14px;
+  width: 76px;
+  height: 30px;
+}
+.clock {
+  position: absolute;
+  left: 58px;
+  top: 14px;
+  width: 76px;
+  height: 30px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+.clock-text {
+  font-size: 20px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+}
+/* Text view. The screen is a pill: rows near the ends must stay narrow. The block sits in the middle between the clock
+   and the trip banner, whether the street takes one line or three. */
+.card {
+  position: absolute;
+  left: 0px;
+  top: 46px;
+  width: 192px;
+  height: 344px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.big-arrow {
+  width: 132px;
+  height: 132px;
+}
+.big-row {
+  margin-top: 8px;
+  height: 70px;
+  flex-direction: row;
+  align-items: center;
+}
+.big-dist {
+  font-size: 60px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.big-unit {
+  margin-left: 6px;
+  margin-top: 18px;
+  font-size: 26px;
+  color: #ffffff;
+}
+.big-street {
+  margin-top: 6px;
+  width: 176px;
+  font-size: 25px;
+  color: #ffffff;
+  text-align: center;
+  lines: 3;
+  text-overflow: ellipsis;
+}
+.trip-bg {
+  position: absolute;
+  left: 0px;
+  top: 392px;
+  width: 192px;
+  height: 136px; /* runs off the screen */
+}
+.trip-box {
+  position: absolute;
+  left: 0px;
+  top: 396px;
+  width: 192px;
+  height: 80px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.trip-main {
+  font-size: 30px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.trip-sub {
+  margin-top: 0px;
+  font-size: 18px;
+  color: #a9b0ba;
+}
+.idle {
+  position: absolute;
+  left: 0px;
+  top: 0px;
+  width: 192px;
+  height: 490px;
+  background-color: #000000;
+  padding-top: 92px;
+  flex-direction: column;
+  align-items: center;
+}
+.idle-name {
+  margin-top: 22px;
+  font-size: 30px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.idle-hint {
+  margin-top: 6px;
+  width: 160px;
+  font-size: 20px;
+  color: #a9b0ba;
+  text-align: center;
+  lines: 2;
+}
+.credit {
+  margin-top: 44px;
+  font-size: 14px;
+  color: #757575;
+}
+</style>

@@ -1,0 +1,19 @@
+{
+  "name": "minavigate-band",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MiNavigate quick app for Xiaomi Smart Band 9 (Vela JS)",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release",
+    "icon": "node ../tools/gen-band-icon.js src/common/logo.png 96 && node ../tools/gen-band-icon.js src/common/idle.png 132",
+    "maneuvers": "node ../tools/gen-maneuver-icons.js src/common/m && node ../tools/gen-maneuver-icons.js src/common/l light",
+    "text-icons": "node ../tools/gen-maneuver-icons.js src/common/t text",
+    "panel": "node ../tools/gen-panel.js src/common/panel.png && node ../tools/gen-panel.js src/common/panel_l.png light",
+    "rider": "node ../tools/gen-rider-icon.js src/common/rider.png && node ../tools/gen-rider-icon.js src/common/rider_l.png light"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "2.0.5"
+  }
+}

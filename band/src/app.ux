@@ -1,0 +1,8 @@
+<script>
+// The interconnect channel is opened by the page (onReady/onShow), not here: per the official demo
+// and band-remote's on-device findings, instance() during app onCreate is too early.
+export default {
+  onCreate() {},
+  onDestroy() {}
+}
+</script>
